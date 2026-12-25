@@ -27,8 +27,22 @@ pub struct Track {
     pub missing: bool,
 }
 
+/// True when systemd started us through spotify-lyrics-overlay.socket and
+/// passed the listening socket (fd 3, socket activation protocol).
+pub fn socket_activated() -> bool {
+    let var = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u32>().ok());
+    var("LISTEN_PID") == Some(std::process::id()) && var("LISTEN_FDS").is_some_and(|n| n >= 1)
+}
+
 pub fn serve(tx: impl Fn(Msg) + Clone + Send + 'static) {
-    let listener = match TcpListener::bind(("127.0.0.1", PORT)) {
+    let bound = if socket_activated() {
+        use std::os::fd::FromRawFd;
+        // SAFETY: systemd hands us fd 3 as a listening TCP socket.
+        Ok(unsafe { TcpListener::from_raw_fd(3) })
+    } else {
+        TcpListener::bind(("127.0.0.1", PORT))
+    };
+    let listener = match bound {
         Ok(l) => l,
         Err(e) => {
             eprintln!("cannot listen on 127.0.0.1:{PORT}: {e} (already running?)");
@@ -88,8 +102,10 @@ fn handle(body: &str, known_uri: &mut String, tx: &(impl Fn(Msg) + Clone + Send 
     match v["type"].as_str() {
         Some("state") => {
             let uri = s("uri");
-            tx(Msg::State { uri: uri.clone(), playing: v["playing"].as_bool().unwrap_or(false), pos: v["pos"].as_f64().unwrap_or(0.0) as u32, enabled: v["enabled"].as_bool().unwrap_or(true) });
-            if uri != *known_uri { "track?" } else { "ok" }
+            let enabled = v["enabled"].as_bool().unwrap_or(true);
+            tx(Msg::State { uri: uri.clone(), playing: v["playing"].as_bool().unwrap_or(false), pos: v["pos"].as_f64().unwrap_or(0.0) as u32, enabled });
+            // Don't ask for the song when switched off: sending it would start us again.
+            if enabled && uri != *known_uri { "track?" } else { "ok" }
         }
         Some("track") => {
             *known_uri = s("uri");

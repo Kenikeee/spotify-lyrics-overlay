@@ -46,6 +46,9 @@ pub enum Msg {
 }
 
 const NOTICE: Duration = Duration::from_secs(6);
+/// When started on demand: quit after this long without a message from Spotify.
+/// It sends one at least every 4 s while playing, so this means closed or paused.
+const IDLE: Duration = Duration::from_secs(15);
 
 const HELP: &str = "\
 spotify-lyrics-overlay - synced Spotify lyrics, shown only over fullscreen apps
@@ -154,9 +157,22 @@ struct App {
     renderer: render::Renderer,
     opts: Opts,
     qh: QueueHandle<App>,
+    /// Started by systemd when Spotify sent something: quit when switched off
+    /// in Spotify, or when Spotify goes quiet (closed or paused).
+    on_demand: bool,
+    last_msg: Instant,
+    bus: Option<zbus::blocking::Connection>,
 }
 
 impl App {
+    fn quit(&self, why: &str) -> ! {
+        eprintln!("quitting: {why}");
+        if let Some(b) = &self.bus {
+            kwin::stop(b);
+        }
+        std::process::exit(0)
+    }
+
     fn now_ms(&self) -> u32 {
         if self.playing { self.pos + self.pos_at.elapsed().as_millis() as u32 } else { self.pos }
     }
@@ -170,7 +186,9 @@ impl App {
     fn handle(&mut self, msg: Msg) {
         match msg {
             Msg::Track(t) => {
+                self.last_msg = Instant::now();
                 eprintln!("track: {} - {} ({} synced lines)", t.artist, t.title, t.lines.len());
+                self.renderer.prepare(&track_text(&t));
                 // A late LRCLIB result for an older song is ignored.
                 if t.uri == self.state_uri || self.track.as_ref().is_none_or(|old| old.uri == t.uri) {
                     if t.missing {
@@ -180,6 +198,10 @@ impl App {
                 }
             }
             Msg::State { uri, playing, pos, enabled } => {
+                self.last_msg = Instant::now();
+                if !enabled && self.on_demand {
+                    self.quit("switched off in Spotify");
+                }
                 if enabled != self.enabled {
                     eprintln!("overlay switched {} in Spotify", if enabled { "on" } else { "off" });
                 }
@@ -368,9 +390,20 @@ impl ProvidesRegistryState for App {
 }
 smithay_client_toolkit::delegate_dispatch2!(App);
 
+/// Everything of a song that may be drawn, for loading the fonts it needs.
+fn track_text(t: &Track) -> String {
+    let mut s = format!("{} {} ", t.title, t.artist);
+    for l in &t.lines {
+        s.push_str(if l.text.trim().is_empty() { "♪" } else { &l.text });
+        s.push(' ');
+    }
+    s
+}
+
 fn snapshot(path: &str) {
     let mut r = render::Renderer::new();
     let t = demo_track();
+    r.prepare(&track_text(&t));
     let l = |i: usize| t.lines[i].text.as_str();
     let rows = r.rows(&format!("{} · {}", t.title, t.artist), Some(l(2)), l(3), Some(l(4)));
     let (w, h) = r.measure(&rows);
@@ -427,6 +460,18 @@ fn main() {
         });
     }
 
+    let on_demand = lyrics::socket_activated();
+    if on_demand {
+        eprintln!("started on demand by systemd");
+        // Check every few seconds whether Spotify has gone quiet.
+        lh.insert_source(Timer::from_duration(Duration::from_secs(5)), |_, _, app: &mut App| {
+            if app.last_msg.elapsed() > IDLE {
+                app.quit(&format!("nothing from Spotify for {} s", IDLE.as_secs()));
+            }
+            TimeoutAction::ToDuration(Duration::from_secs(5))
+        })
+        .expect("idle timer");
+    }
     if opts.demo {
         let _ = tx.send(Msg::Track(demo_track()));
         let _ = tx.send(Msg::State { uri: "demo".into(), playing: true, pos: 0, enabled: true });
@@ -457,6 +502,9 @@ fn main() {
         renderer: render::Renderer::new(),
         opts,
         qh,
+        on_demand,
+        last_msg: Instant::now(),
+        bus,
     };
     loop {
         event_loop.dispatch(None, &mut app).expect("event loop");

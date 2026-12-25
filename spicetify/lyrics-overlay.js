@@ -1,5 +1,8 @@
 // NAME: Lyrics Overlay bridge
 // DESCRIPTION: Sends the current track's lyrics and playback position to spotify-lyrics-overlay (127.0.0.1:47821).
+// The overlay is started on demand by a systemd socket on that port and quits
+// when switched off or when this goes quiet, so nothing is sent while the
+// switch is off or playback is paused.
 
 (function lyricsOverlay() {
     if (!window.Spicetify?.Player?.data || !Spicetify.CosmosAsync || !Spicetify.Playbar) {
@@ -12,17 +15,25 @@
     let last = { at: 0, pos: 0, playing: false };
     const KEY = "lyrics-overlay:enabled";
     let enabled = localStorage.getItem(KEY) !== "false";
+    let lastPost = 0;          // when we last talked to the overlay
 
     async function post(msg) {
+        lastPost = Date.now();
         try {
             const r = await fetch(URL, { method: "POST", headers: { "Content-Type": "text/plain" }, body: JSON.stringify(msg) });
-            if ((await r.text()) === "track?" && track) post(track);
+            if ((await r.text()) === "track?" && track && enabled) post(track);
         } catch (_) { /* overlay not running */ }
     }
 
+    // Probably running: we talked to it less than its 15 s idle timeout ago.
+    const overlayUp = () => Date.now() - lastPost < 15000;
+
     function sendState() {
+        if (!enabled) return;
         const pos = P.getProgress();
         const playing = P.isPlaying();
+        // A pause only matters to a running overlay; don't start one for it.
+        if (!playing && !overlayUp()) { last = { at: Date.now(), pos, playing }; return; }
         last = { at: Date.now(), pos, playing };
         post({ type: "state", uri: P.data?.item?.uri ?? "", playing, pos, enabled });
     }
@@ -43,7 +54,7 @@
 
     async function onSong() {
         const item = P.data?.item;
-        if (!item) return;
+        if (!item || !enabled) return;
         const uri = item.uri;
         const m = item.metadata ?? {};
         const base = {
@@ -56,9 +67,9 @@
         };
         sendState();
         const lines = await spotifyLyrics(uri);
-        if (P.data?.item?.uri !== uri) return; // song changed meanwhile
+        if (P.data?.item?.uri !== uri || !enabled) return; // song changed or switched off meanwhile
         track = { ...base, lines };
-        post(track);
+        if (P.isPlaying() || overlayUp()) post(track); // else sent when playback starts
     }
 
     // On/off switch in the player bar, right next to Spotify's lyrics button.
@@ -73,7 +84,12 @@
         self.active = enabled;
         self.label = label();
         Spicetify.showNotification(label());
-        sendState();
+        if (enabled) {
+            onSong(); // starts the overlay and sends this song
+        } else if (overlayUp()) {
+            // Tell a running overlay to quit; if it already quit, don't start it.
+            post({ type: "state", uri: P.data?.item?.uri ?? "", playing: P.isPlaying(), pos: P.getProgress(), enabled: false });
+        }
     }, false, enabled);
     function placeButton() {
         const lyrics = document.querySelector('.main-nowPlayingBar-right [data-testid="lyrics-button"]');
@@ -89,11 +105,13 @@
 
     P.addEventListener("songchange", onSong);
     P.addEventListener("onplaypause", sendState);
-    // Re-sync on seeks (position jumps) and every few seconds against drift.
+    // While playing: re-sync on seeks (position jumps) and every 4 s, which
+    // also tells the overlay Spotify is still there. Quiet while paused.
     P.addEventListener("onprogress", () => {
         const now = Date.now();
+        const playing = P.isPlaying();
         const predicted = last.pos + (last.playing ? now - last.at : 0);
-        if (Math.abs(P.getProgress() - predicted) > 700 || now - last.at > 4000 || P.isPlaying() !== last.playing) sendState();
+        if (playing !== last.playing || (playing && (Math.abs(P.getProgress() - predicted) > 700 || now - last.at > 4000))) sendState();
     });
     onSong();
 })();

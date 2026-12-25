@@ -1,0 +1,10 @@
+[Unit]
+Description=Spotify lyrics overlay (starts on demand when the Spicetify extension sends lyrics)
+PartOf=graphical-session.target
+
+[Socket]
+ListenStream=127.0.0.1:47821
+NoDelay=true
+
+[Install]
+WantedBy=graphical-session.target

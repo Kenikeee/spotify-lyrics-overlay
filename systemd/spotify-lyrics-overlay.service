@@ -1,0 +1,11 @@
+[Unit]
+Description=Spotify lyrics overlay
+Requires=spotify-lyrics-overlay.socket
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+# Started by the socket; quits by itself when switched off in Spotify or when
+# Spotify goes quiet (closed or paused) for 15 s.
+ExecStart=%h/.local/bin/spotify-lyrics-overlay
+Restart=no

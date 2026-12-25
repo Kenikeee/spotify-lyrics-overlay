@@ -1,7 +1,7 @@
 //! Draws the lyrics panel: header, previous line, current line (big, wraps to
 //! two rows) and next line, right-aligned on a translucent rounded panel.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use fontdue::{Font, FontSettings, Metrics};
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Transform};
@@ -23,38 +23,75 @@ pub struct Row {
 }
 
 pub struct Renderer {
-    regular: Vec<Font>,
-    bold: Vec<Font>,
+    regular: Font,
+    bold: Font,
+    /// Fonts for characters the two above lack (CJK, ♪, ...), loaded only when
+    /// a song needs them: fontdue unpacks every glyph up front, so a CJK font
+    /// costs ~100 MB of RAM and loading them all at startup cost ~250 MB.
+    extra: Vec<Font>,
+    extra_files: Vec<(String, u32)>,
+    looked_up: HashSet<char>,
     glyphs: HashMap<(char, u32, bool), (Metrics, Vec<u8>)>,
 }
 
-fn load(pattern: &str) -> Option<Font> {
+/// Font file and collection index fontconfig picks for a pattern.
+fn resolve(pattern: &str) -> Option<(String, u32)> {
     let out = std::process::Command::new("fc-match").args(["-f", "%{file}\n%{index}", pattern]).output().ok()?;
     let out = String::from_utf8(out.stdout).ok()?;
     let (file, index) = out.split_once('\n')?;
+    Some((file.to_owned(), index.trim().parse().unwrap_or(0)))
+}
+
+fn load_file(file: &str, index: u32) -> Option<Font> {
     let data = std::fs::read(file).ok()?;
-    let settings = FontSettings { collection_index: index.trim().parse().unwrap_or(0), ..Default::default() };
-    Font::from_bytes(data, settings).ok()
+    Font::from_bytes(data, FontSettings { collection_index: index, ..Default::default() }).ok()
+}
+
+fn load(pattern: &str) -> Option<Font> {
+    let (file, index) = resolve(pattern)?;
+    load_file(&file, index)
 }
 
 impl Renderer {
     pub fn new() -> Self {
-        // Fallbacks cover CJK lyrics and symbols the main font lacks.
-        let fallback: Vec<Font> = ["sans-serif:lang=ja", "sans-serif:lang=ko", "symbols"].iter().filter_map(|p| load(p)).collect();
-        let mut regular: Vec<Font> = load("sans-serif").into_iter().collect();
-        let mut bold: Vec<Font> = load("sans-serif:bold").into_iter().collect();
-        if regular.is_empty() || bold.is_empty() {
+        let (Some(regular), Some(bold)) = (load("sans-serif"), load("sans-serif:bold")) else {
             eprintln!("no fonts found via fc-match");
             std::process::exit(1);
+        };
+        Renderer { regular, bold, extra: vec![], extra_files: vec![], looked_up: HashSet::new(), glyphs: HashMap::new() }
+    }
+
+    fn covered(&self, c: char) -> bool {
+        self.regular.lookup_glyph_index(c) != 0
+            && self.bold.lookup_glyph_index(c) != 0
+            || self.extra.iter().any(|f| f.lookup_glyph_index(c) != 0)
+    }
+
+    /// Load fonts for any characters in `text` the main fonts can't draw.
+    /// Call with a song's text before drawing it.
+    pub fn prepare(&mut self, text: &str) {
+        for c in text.chars() {
+            if c.is_whitespace() || c.is_control() || self.covered(c) || !self.looked_up.insert(c) {
+                continue;
+            }
+            let Some((file, index)) = resolve(&format!("sans-serif:charset={:x}", c as u32)) else { continue };
+            if self.extra_files.iter().any(|(f, i)| *f == file && *i == index) {
+                continue;
+            }
+            if let Some(font) = load_file(&file, index).filter(|f| f.lookup_glyph_index(c) != 0) {
+                eprintln!("font: loaded {file} for {c:?}");
+                self.extra.push(font);
+                self.extra_files.push((file, index));
+            }
         }
-        regular.extend(fallback.iter().cloned());
-        bold.extend(fallback);
-        Renderer { regular, bold, glyphs: HashMap::new() }
     }
 
     fn font_for(&self, c: char, bold: bool) -> &Font {
-        let chain = if bold { &self.bold } else { &self.regular };
-        chain.iter().find(|f| f.lookup_glyph_index(c) != 0).unwrap_or(&chain[0])
+        let main = if bold { &self.bold } else { &self.regular };
+        if main.lookup_glyph_index(c) != 0 {
+            return main;
+        }
+        self.extra.iter().find(|f| f.lookup_glyph_index(c) != 0).unwrap_or(main)
     }
 
     fn width(&self, s: &str, px: f32, bold: bool) -> f32 {
@@ -148,7 +185,7 @@ impl Renderer {
         let mut placed = vec![];
         let mut y = PAD - 2.0;
         for r in rows {
-            let lm = self.regular[0].horizontal_line_metrics(r.px).unwrap();
+            let lm = self.regular.horizontal_line_metrics(r.px).unwrap();
             let lh = r.px * LINE_GAP;
             let baseline = y + (lh - (lm.ascent - lm.descent)) / 2.0 + lm.ascent;
             let x = w - PAD - self.width(&r.text, r.px, r.bold);
